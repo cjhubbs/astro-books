@@ -14,6 +14,7 @@ import sys
 import urllib.request
 import urllib.error
 import json
+import unicodedata
 from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime
@@ -50,27 +51,12 @@ class BookAdder:
                     'title': data.get('title', '').strip(),
                     'isbn13': isbn13,
                     'pages': data.get('number_of_pages'),
-                    'publication_year': data.get('publish_date', '')[:4] if data.get('publish_date') else None,
+                    'publication_year': self._parse_year(data.get('publish_date')),
                     'publishers': data.get('publishers', []),
                     'cover_id': data.get('covers', [None])[0] if data.get('covers') else None,
                 }
                 
-                # Extract author - try to get the actual name
-                authors = data.get('authors', [])
-                if authors:
-                    author_key = authors[0].get('key')
-                    if author_key:
-                        # Try to fetch author details
-                        author_name = self._fetch_author_name(author_key)
-                        if author_name:
-                            book_data['author'] = author_name
-                        else:
-                            # Fallback to key-based name
-                            book_data['author'] = authors[0].get('name', 'Unknown Author')
-                    else:
-                        book_data['author'] = authors[0].get('name', 'Unknown Author')
-                else:
-                    book_data['author'] = 'Unknown Author'
+                book_data['author'] = self._find_author(data) or 'Unknown Author'
                 
                 return book_data if book_data.get('title') and book_data.get('author') else None
         
@@ -78,22 +64,59 @@ class BookAdder:
             print(f"Error fetching from Open Library: {e}")
             return None
 
-    def _fetch_author_name(self, author_key: str) -> Optional[str]:
+    def _fetch_json(self, key: str) -> Optional[Dict[str, Any]]:
         """
-        Fetch author name from author key.
+        Fetch an Open Library record by key, e.g. "/authors/OL27349A".
         """
         try:
-            # author_key is like "/authors/OL27349A"
-            if author_key.startswith('/'):
-                author_key = author_key[1:]
-            
-            url = f"https://openlibrary.org/{author_key}.json"
+            url = f"https://openlibrary.org/{key.lstrip('/')}.json"
             req = urllib.request.Request(url, headers={'User-Agent': 'BookAdder/1.0'})
-            with urllib.request.urlopen(req, timeout=5) as response:
-                data = json.loads(response.read().decode('utf-8'))
-                return data.get('name')
-        except Exception:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return json.loads(response.read().decode('utf-8'))
+        except Exception as e:
+            print(f"Error fetching {key}: {e}")
             return None
+
+    def _find_author(self, edition: Dict[str, Any]) -> Optional[str]:
+        """
+        Find the first author's name for an edition record.
+
+        Many editions have no authors of their own; Open Library records them
+        on the parent work instead, so check there too.
+        """
+        name = self._first_author_name(edition.get('authors', []))
+        if name:
+            return name
+        
+        for work_ref in edition.get('works', []):
+            work = self._fetch_json(work_ref['key'])
+            if work:
+                name = self._first_author_name(work.get('authors', []))
+                if name:
+                    return name
+        
+        return None
+
+    def _first_author_name(self, authors: list) -> Optional[str]:
+        """
+        Return the first resolvable name in a list of author entries.
+        """
+        for entry in authors:
+            # Editions list {"key": ...}; works nest it as {"author": {"key": ...}}
+            ref = entry.get('author', entry)
+            key = ref.get('key') if isinstance(ref, dict) else ref
+            record = self._fetch_json(key) if key else None
+            name = (record or {}).get('name') or entry.get('name')
+            if name:
+                return name
+        return None
+
+    def _parse_year(self, publish_date: Optional[str]) -> Optional[str]:
+        """
+        Pull the year out of a free-form date such as "2014" or "March 5, 2014".
+        """
+        match = re.search(r'(?<!\d)(1[5-9]\d\d|20\d\d)(?!\d)', publish_date or '')
+        return match.group(1) if match else None
 
     def get_cover_url(self, cover_id: Optional[int]) -> Optional[str]:
         """Get cover image URL from Open Library."""
@@ -114,6 +137,17 @@ class BookAdder:
         # Strip leading/trailing hyphens
         text = text.strip('-')
         return text
+
+    def slugify_author(self, author: str) -> str:
+        """
+        Slug for an author folder: initials are separated and accents removed,
+        e.g. "J.R.R. Tolkien" -> "j-r-r-tolkien", "Jo Nesbø" -> "jo-nesbo".
+        """
+        # These letters have no accent-plus-base-letter form to decompose into
+        text = author.translate(str.maketrans('øØłŁđĐ', 'oOlLdD'))
+        text = unicodedata.normalize('NFKD', text)
+        text = ''.join(c for c in text if not unicodedata.combining(c))
+        return self.slugify(text.replace('.', ' '))
 
     def download_image(self, url: str, save_path: Path) -> bool:
         """Download image from URL to file."""
@@ -139,6 +173,9 @@ class BookAdder:
         # Get today's date in YYYY-MM-DD format
         today = datetime.now().strftime('%Y-%m-%d')
         
+        # A single quote is escaped by doubling it in a single-quoted YAML string
+        yaml_title = title.replace("'", "''")
+        
         # Build frontmatter
         fm_lines = [
             "book:",
@@ -161,7 +198,7 @@ class BookAdder:
             f"    - {today}",
             "  rating:",
             "  tags: []",
-            f"  title: '{title}'",
+            f"  title: '{yaml_title}'",
         ])
         
         frontmatter = '\n'.join(fm_lines) + '\n'
@@ -192,7 +229,7 @@ class BookAdder:
         print(f"✓ Found: {book_data['title']} by {book_data['author']}")
         
         # Create slugs
-        author_slug = self.slugify(book_data['author'])
+        author_slug = self.slugify_author(book_data['author'])
         book_slug = self.slugify(book_data['title'])
         
         print(f"  Author slug: {author_slug}")
