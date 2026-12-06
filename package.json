@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@astrojs/rss": "^4.0.18",
+    "@astrojs/sitemap": "^3.7.7",
     "astro": "^6.1.5",
     "typescript-slugify": "^1.0.1"
   }
