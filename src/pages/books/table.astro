@@ -1,0 +1,304 @@
+---
+import { getCollection } from "astro:content";
+import BaseLayout from "../../layouts/BaseLayout.astro";
+
+const books = await getCollection("books");
+
+// One row per read, so rereads appear in every year they were read.
+// Dates are date-only (UTC midnight), so use the ISO string to avoid timezone shifts.
+const reads = books
+  .flatMap((book) =>
+    book.data.book.date_read.map((date) => ({
+      ...book.data.book,
+      href: `/books/${book.id}`,
+      date: date.toISOString().slice(0, 10),
+    }))
+  )
+  .sort((a, b) => b.date.localeCompare(a.date) || a.title.localeCompare(b.title));
+
+const years = [...new Set(reads.map((read) => read.date.slice(0, 4)))];
+const totalPages = reads.reduce((sum, read) => sum + (read.pages ?? 0), 0);
+
+const columns = [
+  { key: "date", label: "Date Read", numeric: false },
+  { key: "title", label: "Title", numeric: false },
+  { key: "author", label: "Author", numeric: false },
+  { key: "rating", label: "Rating", numeric: true },
+  { key: "pages", label: "Pages", numeric: true },
+  { key: "published", label: "Published", numeric: true },
+];
+---
+
+<BaseLayout>
+  <meta slot="head" name="robots" content="noindex" />
+
+  <h2 class="table-heading">All Reading</h2>
+
+  <div class="controls">
+    <label>
+      Year
+      <select id="year-filter" autocomplete="off">
+        <option value="">All years</option>
+        {years.map((year) => <option value={year}>{year}</option>)}
+      </select>
+    </label>
+    <label>
+      Search
+      <input id="text-filter" type="search" placeholder="Title or author" autocomplete="off" />
+    </label>
+    <p id="summary" aria-live="polite">
+      {reads.length.toLocaleString("en-US")} books, {totalPages.toLocaleString("en-US")} pages
+    </p>
+  </div>
+
+  <div class="table-wrap">
+    <table id="reads-table">
+      <thead>
+        <tr>
+          {columns.map(({ key, label, numeric }) => (
+            <th scope="col" class:list={{ numeric }} aria-sort={key === "date" ? "descending" : undefined}>
+              <button type="button" data-sort={key}>{label}</button>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {reads.map((read) => (
+          <tr>
+            <td class="date">{read.date}</td>
+            <td><a href={read.href}>{read.title}</a></td>
+            <td>{read.author}</td>
+            <td class="numeric">{read.rating}</td>
+            <td class="numeric">{read.pages}</td>
+            <td class="numeric">{read.publication_year}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+</BaseLayout>
+
+<script>
+  const keys = ["date", "title", "author", "rating", "pages", "published"];
+  const textKeys = ["title", "author"];
+
+  const yearFilter = document.querySelector<HTMLSelectElement>("#year-filter")!;
+  const textFilter = document.querySelector<HTMLInputElement>("#text-filter")!;
+  const summary = document.querySelector<HTMLElement>("#summary")!;
+  const tbody = document.querySelector<HTMLTableSectionElement>("#reads-table tbody")!;
+  const buttons = document.querySelectorAll<HTMLButtonElement>("#reads-table [data-sort]");
+
+  // Ignore case and accents when searching
+  const normalize = (text: string) =>
+    text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
+
+  const rows = Array.from(tbody.rows, (element) => {
+    const values = Array.from(element.cells, (cell) => cell.textContent!.trim());
+    return {
+      element,
+      values,
+      year: values[0].slice(0, 4),
+      pages: Number(values[4]),
+      search: normalize(`${values[1]} ${values[2]}`),
+      sortValues: values.map((value, i) => {
+        if (keys[i] === "title") return value.replace(/^(the|an?)\s+/i, ""); // skip leading article
+        if (keys[i] === "author") return value.replace(/^(.*)\s+(\S+)$/, "$2 $1"); // last name first
+        return value;
+      }),
+    };
+  });
+
+  const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+  const defaultDirection = (key: string) => (textKeys.includes(key) ? "asc" : "desc");
+
+  const params = new URLSearchParams(location.search);
+  const requestedSort = params.get("sort") ?? "";
+  let sort = keys.includes(requestedSort) ? requestedSort : "date";
+  const requestedDirection = params.get("dir") ?? "";
+  let direction = ["asc", "desc"].includes(requestedDirection) ? requestedDirection : defaultDirection(sort);
+
+  const requestedYear = params.get("year") ?? "";
+  if (Array.from(yearFilter.options).some((option) => option.value === requestedYear)) {
+    yearFilter.value = requestedYear;
+  }
+  textFilter.value = params.get("q") ?? "";
+
+  function applySort() {
+    const column = keys.indexOf(sort);
+    const sign = direction === "asc" ? 1 : -1;
+    // Rows start newest first and the sort is stable, so ties stay in that order.
+    const sorted = [...rows].sort((a, b) => {
+      const x = a.sortValues[column];
+      const y = b.sortValues[column];
+      if (!x || !y) return Number(!x) - Number(!y); // blanks always last
+      return sign * collator.compare(x, y);
+    });
+    tbody.append(...sorted.map((row) => row.element));
+
+    buttons.forEach((button) => {
+      const header = button.closest("th")!;
+      if (button.dataset.sort === sort) {
+        header.setAttribute("aria-sort", direction === "asc" ? "ascending" : "descending");
+      } else {
+        header.removeAttribute("aria-sort");
+      }
+    });
+  }
+
+  function applyFilter() {
+    const query = normalize(textFilter.value.trim());
+    let count = 0;
+    let pages = 0;
+    for (const row of rows) {
+      const visible = (!yearFilter.value || row.year === yearFilter.value) && row.search.includes(query);
+      row.element.hidden = !visible;
+      if (visible) {
+        count++;
+        pages += row.pages;
+      }
+    }
+    summary.textContent =
+      `${count.toLocaleString("en-US")} book${count === 1 ? "" : "s"}, ` +
+      `${pages.toLocaleString("en-US")} page${pages === 1 ? "" : "s"}`;
+  }
+
+  function updateUrl() {
+    const next = new URLSearchParams();
+    if (yearFilter.value) next.set("year", yearFilter.value);
+    if (textFilter.value.trim()) next.set("q", textFilter.value.trim());
+    if (sort !== "date") next.set("sort", sort);
+    if (direction !== defaultDirection(sort)) next.set("dir", direction);
+    const query = next.toString();
+    history.replaceState(null, "", query ? `?${query}` : location.pathname);
+  }
+
+  buttons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const key = button.dataset.sort!;
+      direction = key === sort ? (direction === "asc" ? "desc" : "asc") : defaultDirection(key);
+      sort = key;
+      applySort();
+      updateUrl();
+    });
+  });
+
+  yearFilter.addEventListener("change", () => {
+    applyFilter();
+    updateUrl();
+  });
+  textFilter.addEventListener("input", applyFilter);
+  textFilter.addEventListener("change", updateUrl);
+
+  applySort();
+  applyFilter();
+</script>
+
+<style>
+  .table-heading {
+    text-align: center;
+    margin-bottom: 1.5rem;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 1.5rem;
+    margin-bottom: 1rem;
+    font: 400 0.95rem/1.4 var(--ui);
+  }
+
+  .controls label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--text-secondary);
+  }
+
+  .controls select,
+  .controls input {
+    font: inherit;
+    font-size: 1rem;
+    padding: 0.4rem 0.6rem;
+    color: var(--text-primary);
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+    min-width: 0;
+  }
+
+  #summary {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font: 400 0.95rem/1.4 var(--ui);
+  }
+
+  th,
+  td {
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  th {
+    white-space: nowrap;
+    background-color: var(--bg-secondary);
+  }
+
+  th button {
+    font: inherit;
+    font-weight: 600;
+    color: var(--text-heading);
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+
+  th button::after {
+    content: "↓";
+    margin-left: 0.35rem;
+    visibility: hidden;
+  }
+
+  th[aria-sort] button::after {
+    visibility: visible;
+  }
+
+  th[aria-sort="ascending"] button::after {
+    content: "↑";
+  }
+
+  .numeric {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Arrow goes on the left so numeric headers line up with their values */
+  th.numeric button {
+    display: inline-flex;
+    flex-direction: row-reverse;
+    gap: 0.35rem;
+  }
+
+  th.numeric button::after {
+    margin-left: 0;
+  }
+
+  .date {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  tbody tr:hover {
+    background-color: var(--bg-secondary);
+  }
+</style>

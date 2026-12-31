@@ -120,6 +120,7 @@ const pageLinks = generatePageLinks(page, totalPages_calc);
       <strong style="color: var(--text-primary);">{totalBooks}</strong> book{totalBooks !== 1 ? 's' : ''} read • 
       <strong style="color: var(--text-primary);">{totalPagesCount}</strong> page{totalPagesCount !== 1 ? 's' : ''}
     </p>
+    <p><a href={`/books/table?year=${year}`}>View as table</a></p>
   </div>
 
   {totalBooks === 0 ? (
